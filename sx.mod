@@ -1,6 +1,6 @@
 entry "./src/sxc.sx"
-version "v0.0.18"
-spectre_version "v0.0.18"
+version "v0.0.19"
+spectre_version "v0.0.19"
 
 var {
     DEFAULT="dev-build"
