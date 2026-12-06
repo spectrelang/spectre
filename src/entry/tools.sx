@@ -145,6 +145,128 @@ pub fn cmd_test(
     )
 }
 
+fn cmd_instrumented(
+    args: list[ref u8],
+    argc: i64,
+    input_arg_i: i64,
+    exe_path: ref u8,
+    arena: allocators.Arena,
+    frontend_arena: allocators.ScopedArenaAllocator,
+    heap_viz: bool
+) i32 = trust {
+    val source: mut ref u8 = c""
+    val passthrough: mut list[ref u8] = mem.new[ref u8]()
+    val ai: mut i64 = input_arg_i + 1
+    for {
+        if ai >= argc {
+            break
+        }
+        val arg_opt = @get(args, ai)
+        if arg_opt is some av {
+            val arg: ref u8 = av as ref u8
+            if cstr.cmp(arg, c"-h") == 0 || cstr.cmp(arg, c"-help") == 0 {
+                if heap_viz {
+                    return meta.print_help("hv")
+                }
+                return meta.print_help("prof")
+            }
+            if cstr.starts_with(arg, c"-") {
+                @append(passthrough, arg)
+                if cstr.cmp(arg, c"-o") == 0
+                || cstr.cmp(arg, c"-output") == 0
+                || cstr.cmp(arg, c"-d") == 0 {
+                    ai++
+                    val value_opt = @get(args, ai)
+                    if value_opt is some v {
+                        @append(passthrough, v as ref u8)
+                    } else {
+                        diag.error_label()
+                        stdio.print(" {s} requires a value\n", {arg})
+                        return 1
+                    }
+                }
+            } elif cstr.cmp(source, c"") == 0 {
+                source = arg
+            } else {
+                @append(passthrough, arg)
+            }
+        }
+        ai++
+    }
+    if cstr.cmp(source, c"") == 0 {
+        diag.puts_error_label()
+        if heap_viz {
+            stdio.puts(" hv requires an input file")
+        } else {
+            stdio.puts(" prof requires an input file")
+        }
+        return 1
+    }
+    @append(passthrough, c"-runtime:hosted")
+    if heap_viz {
+        @append(passthrough, c"-hv")
+    } else {
+        @append(passthrough, c"-profile")
+    }
+    val compile_args: mut list[ref u8] = mem.new[ref u8]()
+    @append(compile_args, exe_path)
+    @append(compile_args, source)
+    for flag in passthrough {
+        @append(compile_args, flag)
+    }
+    return compile.run(
+        compile_args,
+        @len(compile_args) as i64,
+        1,
+        source,
+        true,
+        exe_path,
+        arena,
+        frontend_arena,
+        false,
+        false,
+        false
+    )
+}
+
+pub fn prof(
+    args: list[ref u8],
+    argc: i64,
+    input_arg_i: i64,
+    exe_path: ref u8,
+    arena: allocators.Arena,
+    frontend_arena: allocators.ScopedArenaAllocator
+) i32 = trust {
+    return cmd_instrumented(
+        args,
+        argc,
+        input_arg_i,
+        exe_path,
+        arena,
+        frontend_arena,
+        false
+    )
+}
+
+pub fn hv(
+    args: list[ref u8],
+    argc: i64,
+    input_arg_i: i64,
+    exe_path: ref u8,
+    arena: allocators.Arena,
+    frontend_arena: allocators.ScopedArenaAllocator
+) i32 = trust {
+    return cmd_instrumented(
+        args,
+        argc,
+        input_arg_i,
+        exe_path,
+        arena,
+        frontend_arena,
+        true
+    )
+}
+
 pub fn fmt(args: list[ref u8]) i32 = trust {
     val fmt_paths: mut list[ref u8] = mem.new[ref u8]()
     val fmt_stdout: mut bool = false

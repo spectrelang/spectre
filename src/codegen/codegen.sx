@@ -114,6 +114,11 @@ pub type CgCtx = {
     global_inits: mut list[ref GlobalInit]
     release_mode: mut bool
     leak_check: mut bool
+    profile: mut bool
+    heap_viz: mut bool
+    vprof: mut bool
+    prof_wrap_names: mut list[ref u8]
+    prof_wrap_displays: mut list[ref u8]
     panic_present: mut bool
     src_target: mut ref u8
     inv_tnames: mut list[ref u8]
@@ -276,6 +281,11 @@ fn cg_new() ref CgCtx = trust {
     ctx.global_inits = mem.new[ref GlobalInit]()
     ctx.release_mode = false
     ctx.leak_check = false
+    ctx.profile = false
+    ctx.heap_viz = false
+    ctx.vprof = false
+    ctx.prof_wrap_names = mem.new[ref u8]()
+    ctx.prof_wrap_displays = mem.new[ref u8]()
     ctx.panic_present = false
     ctx.src_target = c""
     ctx.inv_tnames = mem.new[ref u8]()
@@ -2347,6 +2357,958 @@ fn cg_alloc_runtime_c_source() str.StringView = trust {
     \\
 }
 
+pub fn instrumentation_runtime_c_source() str.StringView = trust {
+    return \\
+    \\#ifdef _WIN32
+    \\#ifndef WIN32_LEAN_AND_MEAN
+    \\#define WIN32_LEAN_AND_MEAN
+    \\#endif
+    \\#include <windows.h>
+    \\#elif defined(__APPLE__)
+    \\#include <mach/mach_time.h>
+    \\#endif
+    \\#include <stdint.h>
+    \\#include <stdlib.h>
+    \\#include <string.h>
+    \\#include <stdio.h>
+    \\#include <time.h>
+    \\
+    \\static double sx__prof_now(void) {
+    \\#ifdef _WIN32
+    \\    static LARGE_INTEGER freq;
+    \\    static int have_freq = 0;
+    \\    if (!have_freq) {
+    \\        QueryPerformanceFrequency(&freq);
+    \\        have_freq = 1;
+    \\    }
+    \\    LARGE_INTEGER counter;
+    \\    QueryPerformanceCounter(&counter);
+    \\    return (double)counter.QuadPart / (double)freq.QuadPart;
+    \\#elif defined(__APPLE__)
+    \\    static mach_timebase_info_data_t tb;
+    \\    static int have_tb = 0;
+    \\    if (!have_tb) {
+    \\        mach_timebase_info(&tb);
+    \\        have_tb = 1;
+    \\    }
+    \\    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
+    \\#else
+    \\    struct timespec ts;
+    \\#ifdef CLOCK_MONOTONIC
+    \\    clock_gettime(CLOCK_MONOTONIC, &ts);
+    \\#else
+    \\    clock_gettime(CLOCK_REALTIME, &ts);
+    \\#endif
+    \\    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    \\#endif
+    \\}
+    \\
+    \\typedef struct {
+    \\    const char* name;
+    \\    long long calls;
+    \\    long long depth;
+    \\    double started;
+    \\    double total;
+    \\} sx_prof_fn;
+    \\
+    \\static sx_prof_fn* sx_prof_fns = 0;
+    \\static long long sx_prof_fn_count = 0;
+    \\static long long sx_prof_fn_cap = 0;
+    \\static double sx_prof_started = 0.0;
+    \\static int sx_prof_started_ok = 0;
+    \\static int sx_prof_atexit = 0;
+    \\static const char** sx_prof_stack = 0;
+    \\static long long sx_prof_sp = 0;
+    \\static long long sx_prof_stack_cap = 0;
+    \\
+    \\static void __sx_prof_finish(void);
+    \\
+    \\static long long sx__prof_find(const char* name) {
+    \\    long long i;
+    \\    for (i = 0; i < sx_prof_fn_count; i++) {
+    \\        if (sx_prof_fns[i].name == name || strcmp(sx_prof_fns[i].name, name) == 0) {
+    \\            return i;
+    \\        }
+    \\    }
+    \\    if (sx_prof_fn_count == sx_prof_fn_cap) {
+    \\        long long next_cap = sx_prof_fn_cap ? sx_prof_fn_cap * 2 : 32;
+    \\        sx_prof_fn* next = (sx_prof_fn*)realloc(sx_prof_fns, (size_t)next_cap * sizeof(sx_prof_fn));
+    \\        if (!next) {
+    \\            return -1;
+    \\        }
+    \\        sx_prof_fns = next;
+    \\        sx_prof_fn_cap = next_cap;
+    \\    }
+    \\    i = sx_prof_fn_count++;
+    \\    sx_prof_fns[i].name = name;
+    \\    sx_prof_fns[i].calls = 0;
+    \\    sx_prof_fns[i].depth = 0;
+    \\    sx_prof_fns[i].started = 0.0;
+    \\    sx_prof_fns[i].total = 0.0;
+    \\    return i;
+    \\}
+    \\
+    \\void __sx_prof_enter(const char* name) {
+    \\    if (!sx_prof_started_ok) {
+    \\        sx_prof_started_ok = 1;
+    \\        sx_prof_started = sx__prof_now();
+    \\#if defined(SX_PROF_SHOW) || defined(SX_HEAP_SHOW)
+    \\#ifdef _WIN32
+    \\        SetConsoleOutputCP(CP_UTF8);
+    \\#endif
+    \\        if (!sx_prof_atexit) {
+    \\            sx_prof_atexit = 1;
+    \\            atexit(__sx_prof_finish);
+    \\        }
+    \\#endif
+    \\    }
+    \\    if (!name) {
+    \\        name = "?";
+    \\    }
+    \\    long long idx = sx__prof_find(name);
+    \\    if (idx >= 0) {
+    \\        if (sx_prof_fns[idx].depth == 0) {
+    \\            sx_prof_fns[idx].started = sx__prof_now();
+    \\        }
+    \\        sx_prof_fns[idx].depth++;
+    \\        sx_prof_fns[idx].calls++;
+    \\    }
+    \\    if (sx_prof_sp == sx_prof_stack_cap) {
+    \\        long long next_cap = sx_prof_stack_cap ? sx_prof_stack_cap * 2 : 64;
+    \\        const char** next = (const char**)realloc(sx_prof_stack, (size_t)next_cap * sizeof(const char*));
+    \\        if (!next) {
+    \\            return;
+    \\        }
+    \\        sx_prof_stack = next;
+    \\        sx_prof_stack_cap = next_cap;
+    \\    }
+    \\    sx_prof_stack[sx_prof_sp++] = name;
+    \\}
+    \\
+    \\void __sx_prof_exit(const char* name) {
+    \\    if (!name) {
+    \\        name = "?";
+    \\    }
+    \\    long long idx = sx__prof_find(name);
+    \\    if (idx >= 0) {
+    \\        if (sx_prof_fns[idx].depth > 0) {
+    \\            sx_prof_fns[idx].depth--;
+    \\        }
+    \\        if (sx_prof_fns[idx].depth == 0) {
+    \\            sx_prof_fns[idx].total += sx__prof_now() - sx_prof_fns[idx].started;
+    \\        }
+    \\    }
+    \\    if (sx_prof_sp > 0) {
+    \\        sx_prof_sp--;
+    \\    }
+    \\}
+    \\
+    \\const char* __sx_prof_current(void) {
+    \\    if (sx_prof_sp > 0) {
+    \\        return sx_prof_stack[sx_prof_sp - 1];
+    \\    }
+    \\    return 0;
+    \\}
+    \\
+    \\typedef struct sx_heap_block {
+    \\    struct sx_heap_block* prev;
+    \\    struct sx_heap_block* next;
+    \\    unsigned long long size;
+    \\    unsigned long long magic;
+    \\    const char* file;
+    \\    long long line;
+    \\    const char* owner;
+    \\} sx_heap_block;
+    \\
+    \\typedef struct {
+    \\    void* address;
+    \\    unsigned long long size;
+    \\    long long line;
+    \\    const char* file;
+    \\} sx_leak_record;
+    \\
+    \\#define SX_HEAP_MAGIC 0x53484D56ULL
+    \\
+    \\static sx_heap_block* sx_heap_head = 0;
+    \\static long long sx_heap_live_count = 0;
+    \\static unsigned long long sx_heap_live_bytes = 0;
+    \\static unsigned long long sx_heap_peak_bytes = 0;
+    \\static double sx_heap_peak_time = 0.0;
+    \\static const char* sx_heap_peak_owner = 0;
+    \\static long long sx_heap_total_allocs = 0;
+    \\static long long sx_heap_total_frees = 0;
+    \\static long long sx_heap_bad_frees = 0;
+    \\static unsigned long long sx_heap_span_lo = ~0ULL;
+    \\static unsigned long long sx_heap_span_hi = 0;
+    \\
+    \\static double sx_heap_origin = 0.0;
+    \\static int sx_heap_origin_ok = 0;
+    \\static double* sx_heap_sample_t = 0;
+    \\static unsigned long long* sx_heap_sample_v = 0;
+    \\static long long sx_heap_sample_n = 0;
+    \\static long long sx_heap_sample_cap = 0;
+    \\static double sx_heap_last_sample = 0.0;
+    \\static long long sx_heap_events = 0;
+    \\
+    \\static sx_leak_record* sx_leak_records = 0;
+    \\static long long sx_leak_records_cap = 0;
+    \\
+    \\static double sx__heap_clock(void) {
+    \\    if (sx_prof_started_ok) {
+    \\        return sx__prof_now() - sx_prof_started;
+    \\    }
+    \\    if (!sx_heap_origin_ok) {
+    \\        sx_heap_origin_ok = 1;
+    \\        sx_heap_origin = sx__prof_now();
+    \\        return 0.0;
+    \\    }
+    \\    return sx__prof_now() - sx_heap_origin;
+    \\}
+    \\
+    \\static void sx__heap_sample_add(double t, unsigned long long value) {
+    \\    if (sx_heap_sample_n == sx_heap_sample_cap) {
+    \\        long long next_cap = sx_heap_sample_cap ? sx_heap_sample_cap * 2 : 64;
+    \\        double* nt = (double*)realloc(sx_heap_sample_t, (size_t)next_cap * sizeof(double));
+    \\        unsigned long long* nv = (unsigned long long*)realloc(sx_heap_sample_v, (size_t)next_cap * sizeof(unsigned long long));
+    \\        if (!nt || !nv) {
+    \\            if (nt) sx_heap_sample_t = nt;
+    \\            if (nv) sx_heap_sample_v = nv;
+    \\            return;
+    \\        }
+    \\        sx_heap_sample_t = nt;
+    \\        sx_heap_sample_v = nv;
+    \\        sx_heap_sample_cap = next_cap;
+    \\    }
+    \\    sx_heap_sample_t[sx_heap_sample_n] = t;
+    \\    sx_heap_sample_v[sx_heap_sample_n] = value;
+    \\    sx_heap_sample_n++;
+    \\}
+    \\
+    \\static void sx__heap_sample(double t) {
+    \\    sx_heap_events++;
+    \\    if (sx_heap_sample_n == 0 || t - sx_heap_last_sample >= 0.005 || (sx_heap_events % 64) == 0) {
+    \\        sx__heap_sample_add(t, sx_heap_live_bytes);
+    \\        sx_heap_last_sample = t;
+    \\    }
+    \\}
+    \\
+    \\static void sx__heap_unlink(sx_heap_block* b) {
+    \\    if (b->prev) {
+    \\        b->prev->next = b->next;
+    \\    } else {
+    \\        sx_heap_head = b->next;
+    \\    }
+    \\    if (b->next) {
+    \\        b->next->prev = b->prev;
+    \\    }
+    \\}
+    \\
+    \\void* __sx_leak_alloc(unsigned long long size, const char* file, long long line) {
+    \\    if (size == 0) {
+    \\        size = 1;
+    \\    }
+    \\    sx_heap_block* b = (sx_heap_block*)malloc(sizeof(sx_heap_block) + (size_t)size);
+    \\    if (!b) {
+    \\        return 0;
+    \\    }
+    \\    b->prev = 0;
+    \\    b->next = sx_heap_head;
+    \\    if (sx_heap_head) {
+    \\        sx_heap_head->prev = b;
+    \\    }
+    \\    sx_heap_head = b;
+    \\    b->size = size;
+    \\    b->magic = SX_HEAP_MAGIC;
+    \\    b->file = file ? file : "?";
+    \\    b->line = line;
+    \\    b->owner = __sx_prof_current();
+    \\    unsigned long long addr = (unsigned long long)(uintptr_t)(b + 1);
+    \\    if (addr < sx_heap_span_lo) sx_heap_span_lo = addr;
+    \\    if (addr + size > sx_heap_span_hi) sx_heap_span_hi = addr + size;
+    \\    sx_heap_live_count++;
+    \\    sx_heap_live_bytes += size;
+    \\    sx_heap_total_allocs++;
+    \\    double t = sx__heap_clock();
+    \\    if (sx_heap_live_bytes > sx_heap_peak_bytes) {
+    \\        sx_heap_peak_bytes = sx_heap_live_bytes;
+    \\        sx_heap_peak_time = t;
+    \\        sx_heap_peak_owner = b->owner;
+    \\        sx__heap_sample_add(t, sx_heap_live_bytes);
+    \\        sx_heap_last_sample = t;
+    \\    } else {
+    \\        sx__heap_sample(t);
+    \\    }
+    \\    return (void*)(b + 1);
+    \\}
+    \\
+    \\void* __sx_leak_calloc(unsigned long long count, unsigned long long size, const char* file, long long line) {
+    \\    unsigned long long total = count * size;
+    \\    void* p = __sx_leak_alloc(total, file, line);
+    \\    if (p) {
+    \\        memset(p, 0, (size_t)total);
+    \\    }
+    \\    return p;
+    \\}
+    \\
+    \\void __sx_leak_free(void* ptr) {
+    \\    if (!ptr) {
+    \\        return;
+    \\    }
+    \\    sx_heap_block* b = ((sx_heap_block*)ptr) - 1;
+    \\    if (b->magic != SX_HEAP_MAGIC) {
+    \\        sx_heap_bad_frees++;
+    \\        return;
+    \\    }
+    \\    b->magic = 0;
+    \\    sx__heap_unlink(b);
+    \\    sx_heap_live_count--;
+    \\    sx_heap_live_bytes -= b->size;
+    \\    sx_heap_total_frees++;
+    \\    sx__heap_sample(sx__heap_clock());
+    \\    memset(ptr, 0xDD, (size_t)b->size);
+    \\    free(b);
+    \\}
+    \\
+    \\void* __sx_leak_realloc(void* ptr, unsigned long long size, const char* file, long long line) {
+    \\    if (!ptr) {
+    \\        return __sx_leak_alloc(size, file, line);
+    \\    }
+    \\    if (size == 0) {
+    \\        __sx_leak_free(ptr);
+    \\        return 0;
+    \\    }
+    \\    sx_heap_block* b = ((sx_heap_block*)ptr) - 1;
+    \\    if (b->magic != SX_HEAP_MAGIC) {
+    \\        sx_heap_bad_frees++;
+    \\        return 0;
+    \\    }
+    \\    unsigned long long old_size = b->size;
+    \\    void* next = __sx_leak_alloc(size, file, line);
+    \\    if (!next) {
+    \\        return 0;
+    \\    }
+    \\    memcpy(next, ptr, (size_t)(old_size < size ? old_size : size));
+    \\    __sx_leak_free(ptr);
+    \\    return next;
+    \\}
+    \\
+    \\static long long sx__leak_collect_records(void) {
+    \\    long long count = sx_heap_live_count;
+    \\    if (count > sx_leak_records_cap) {
+    \\        long long cap = count < 8 ? 8 : count;
+    \\        sx_leak_record* next = (sx_leak_record*)realloc(sx_leak_records, (size_t)cap * sizeof(sx_leak_record));
+    \\        if (!next) {
+    \\            return 0;
+    \\        }
+    \\        sx_leak_records = next;
+    \\        sx_leak_records_cap = cap;
+    \\    }
+    \\    long long index = 0;
+    \\    sx_heap_block* b = sx_heap_head;
+    \\    while (b) {
+    \\        sx_leak_records[index].address = (void*)(b + 1);
+    \\        sx_leak_records[index].size = b->size;
+    \\        sx_leak_records[index].line = b->line;
+    \\        sx_leak_records[index].file = b->file;
+    \\        index++;
+    \\        b = b->next;
+    \\    }
+    \\    return index;
+    \\}
+    \\
+    \\void __sx_leak_fill(long long* out) {
+    \\    if (!out) {
+    \\        return;
+    \\    }
+    \\    long long record_count = sx__leak_collect_records();
+    \\    out[0] = 1;
+    \\    out[1] = sx_heap_live_count;
+    \\    out[2] = (long long)sx_heap_live_bytes;
+    \\    out[3] = sx_heap_total_allocs;
+    \\    out[4] = sx_heap_total_frees;
+    \\    out[5] = (long long)sx_heap_peak_bytes;
+    \\    out[6] = sx_heap_bad_frees;
+    \\    out[7] = (long long)(intptr_t)sx_leak_records;
+    \\    out[8] = record_count;
+    \\}
+    \\
+    \\static void sx__fmt_time(char* out, size_t cap, double sec) {
+    \\    if (sec >= 1.0) {
+    \\        snprintf(out, cap, "%.3fs", sec);
+    \\    } else if (sec >= 0.1) {
+    \\        snprintf(out, cap, "%.0fms", sec * 1000.0);
+    \\    } else if (sec >= 0.001) {
+    \\        snprintf(out, cap, "%.1fms", sec * 1000.0);
+    \\    } else if (sec >= 0.000001) {
+    \\        snprintf(out, cap, "%.1fus", sec * 1000000.0);
+    \\    } else {
+    \\        snprintf(out, cap, "%.0fns", sec * 1000000000.0);
+    \\    }
+    \\}
+    \\
+    \\static void sx__fmt_bytes(char* out, size_t cap, unsigned long long bytes) {
+    \\    if (bytes < 1024ULL) {
+    \\        snprintf(out, cap, "%llu B", bytes);
+    \\    } else if (bytes < 1024ULL * 1024ULL) {
+    \\        snprintf(out, cap, "%.1f KiB", (double)bytes / 1024.0);
+    \\    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+    \\        snprintf(out, cap, "%.1f MiB", (double)bytes / (1024.0 * 1024.0));
+    \\    } else {
+    \\        snprintf(out, cap, "%.2f GiB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+    \\    }
+    \\}
+    \\
+    \\static void sx__fmt_count(char* out, size_t cap, long long value) {
+    \\    char raw[64];
+    \\    snprintf(raw, sizeof(raw), "%lld", value);
+    \\    size_t n = strlen(raw);
+    \\    size_t pos = 0;
+    \\    size_t start = 0;
+    \\    if (raw[0] == '-') {
+    \\        out[pos++] = '-';
+    \\        start = 1;
+    \\    }
+    \\    size_t digits = n - start;
+    \\    size_t i;
+    \\    for (i = 0; i < digits; i++) {
+    \\        if (i > 0 && (digits - i) % 3 == 0 && pos + 1 < cap) {
+    \\            out[pos++] = ',';
+    \\        }
+    \\        if (pos + 1 < cap) {
+    \\            out[pos++] = raw[start + i];
+    \\        }
+    \\    }
+    \\    out[pos] = 0;
+    \\}
+    \\
+    \\static const char* sx__base_name(const char* path) {
+    \\    if (!path) {
+    \\        return "?";
+    \\    }
+    \\    const char* slash = strrchr(path, '/');
+    \\    const char* back = strrchr(path, '\\');
+    \\    const char* base = path;
+    \\    if (slash) {
+    \\        base = slash + 1;
+    \\    }
+    \\    if (back && back + 1 > base) {
+    \\        base = back + 1;
+    \\    }
+    \\    return base;
+    \\}
+    \\
+    \\static void sx__rule(const char* ch, int count) {
+    \\    int i;
+    \\    for (i = 0; i < count; i++) {
+    \\        fputs(ch, stdout);
+    \\    }
+    \\    fputc('\n', stdout);
+    \\}
+    \\
+    \\#ifdef SX_PROF_SHOW
+    \\static int sx__prof_cmp(const void* a, const void* b) {
+    \\    long long ia = *(const long long*)a;
+    \\    long long ib = *(const long long*)b;
+    \\    double ta = sx_prof_fns[ia].total;
+    \\    double tb = sx_prof_fns[ib].total;
+    \\    if (ta < tb) return 1;
+    \\    if (ta > tb) return -1;
+    \\    return 0;
+    \\}
+    \\
+    \\static void sx__prof_report(double end) {
+    \\    double elapsed = end - sx_prof_started;
+    \\    char total_buf[32];
+    \\    sx__fmt_time(total_buf, sizeof(total_buf), elapsed);
+    \\    printf("\nProfile  ·  program completed in %s\n\n", total_buf);
+    \\    printf("%-32s %10s %10s %10s  %s\n", "Function", "Calls", "Total", "Average", "Share");
+    \\    sx__rule("─", 78);
+    \\    long long visible = 0;
+    \\    long long i;
+    \\    for (i = 0; i < sx_prof_fn_count; i++) {
+    \\        if (sx_prof_fns[i].calls > 0) {
+    \\            visible++;
+    \\        }
+    \\    }
+    \\    if (visible == 0) {
+    \\        printf("  no instrumented calls recorded\n");
+    \\        sx__rule("─", 78);
+    \\        return;
+    \\    }
+    \\    long long* order = (long long*)malloc((size_t)visible * sizeof(long long));
+    \\    if (!order) {
+    \\        return;
+    \\    }
+    \\    long long k = 0;
+    \\    for (i = 0; i < sx_prof_fn_count; i++) {
+    \\        if (sx_prof_fns[i].calls > 0) {
+    \\            order[k++] = i;
+    \\        }
+    \\    }
+    \\    qsort(order, (size_t)visible, sizeof(long long), sx__prof_cmp);
+    \\    long long shown = visible < 15 ? visible : 15;
+    \\    for (i = 0; i < shown; i++) {
+    \\        long long idx = order[i];
+    \\        char calls[32];
+    \\        char total[32];
+    \\        char avg[32];
+    \\        sx__fmt_count(calls, sizeof(calls), sx_prof_fns[idx].calls);
+    \\        sx__fmt_time(total, sizeof(total), sx_prof_fns[idx].total);
+    \\        sx__fmt_time(avg, sizeof(avg), sx_prof_fns[idx].calls > 0 ? sx_prof_fns[idx].total / (double)sx_prof_fns[idx].calls : 0.0);
+    \\        double share = elapsed > 0.0 ? (sx_prof_fns[idx].total / elapsed) * 100.0 : 0.0;
+    \\        if (share > 100.0) share = 100.0;
+    \\        int fill = (int)(share * 12.0 / 100.0 + 0.5);
+    \\        if (fill > 12) fill = 12;
+    \\        if (fill < 0) fill = 0;
+    \\        printf("%-32.32s %10s %10s %10s  ", sx_prof_fns[idx].name, calls, total, avg);
+    \\        int bi;
+    \\        for (bi = 0; bi < 12; bi++) {
+    \\            fputs(bi < fill ? "█" : "░", stdout);
+    \\        }
+    \\        printf(" %5.1f%%\n", share);
+    \\    }
+    \\    if (visible > shown) {
+    \\        char more[64];
+    \\        sx__fmt_count(more, sizeof(more), visible - shown);
+    \\        printf("  ... %s more function%s\n", more, (visible - shown) == 1 ? "" : "s");
+    \\    }
+    \\    sx__rule("─", 78);
+    \\    free(order);
+    \\}
+    \\#endif
+    \\
+    \\#ifdef SX_HEAP_SHOW
+    \\typedef struct {
+    \\    const char* file;
+    \\    long long line;
+    \\    const char* owner;
+    \\    long long count;
+    \\    unsigned long long bytes;
+    \\} sx_site;
+    \\
+    \\static int sx__site_cmp(const void* a, const void* b) {
+    \\    const sx_site* sa = (const sx_site*)a;
+    \\    const sx_site* sb = (const sx_site*)b;
+    \\    if (sa->bytes < sb->bytes) return 1;
+    \\    if (sa->bytes > sb->bytes) return -1;
+    \\    return 0;
+    \\}
+    \\
+    \\static int sx__block_cmp(const void* a, const void* b) {
+    \\    const sx_heap_block* ba = *(sx_heap_block* const*)a;
+    \\    const sx_heap_block* bb = *(sx_heap_block* const*)b;
+    \\    if (ba < bb) return -1;
+    \\    if (ba > bb) return 1;
+    \\    return 0;
+    \\}
+    \\
+    \\static sx_site* sx__collect_sites(long long* out_count) {
+    \\    long long cap = 64;
+    \\    long long count = 0;
+    \\    sx_site* sites = (sx_site*)malloc((size_t)cap * sizeof(sx_site));
+    \\    if (!sites) {
+    \\        *out_count = 0;
+    \\        return 0;
+    \\    }
+    \\    sx_heap_block* b = sx_heap_head;
+    \\    while (b) {
+    \\        long long i;
+    \\        int found = 0;
+    \\        for (i = 0; i < count; i++) {
+    \\            if (sites[i].line == b->line && strcmp(sites[i].file, b->file ? b->file : "?") == 0) {
+    \\                sites[i].count++;
+    \\                sites[i].bytes += b->size;
+    \\                if (!sites[i].owner) {
+    \\                    sites[i].owner = b->owner;
+    \\                }
+    \\                found = 1;
+    \\                break;
+    \\            }
+    \\        }
+    \\        if (!found) {
+    \\            if (count == cap) {
+    \\                long long next_cap = cap * 2;
+    \\                sx_site* next = (sx_site*)realloc(sites, (size_t)next_cap * sizeof(sx_site));
+    \\                if (!next) {
+    \\                    break;
+    \\                }
+    \\                sites = next;
+    \\                cap = next_cap;
+    \\            }
+    \\            sites[count].file = b->file ? b->file : "?";
+    \\            sites[count].line = b->line;
+    \\            sites[count].owner = b->owner;
+    \\            sites[count].count = 1;
+    \\            sites[count].bytes = b->size;
+    \\            count++;
+    \\        }
+    \\        b = b->next;
+    \\    }
+    \\    *out_count = count;
+    \\    return sites;
+    \\}
+    \\
+    \\static void sx__heap_size_classes(void) {
+    \\    static const unsigned long long limits[5] = {32ULL, 128ULL, 1024ULL, 65536ULL, ~0ULL};
+    \\    static const char* names[5] = {"<= 32 B", "<= 128 B", "<= 1 KiB", "<= 64 KiB", "> 64 KiB"};
+    \\    long long counts[5] = {0, 0, 0, 0, 0};
+    \\    unsigned long long bytes[5] = {0, 0, 0, 0, 0};
+    \\    sx_heap_block* b = sx_heap_head;
+    \\    while (b) {
+    \\        int c = 4;
+    \\        int i;
+    \\        for (i = 0; i < 5; i++) {
+    \\            if (b->size <= limits[i]) {
+    \\                c = i;
+    \\                break;
+    \\            }
+    \\        }
+    \\        counts[c]++;
+    \\        bytes[c] += b->size;
+    \\        b = b->next;
+    \\    }
+    \\    unsigned long long max_bytes = 1;
+    \\    int i;
+    \\    for (i = 0; i < 5; i++) {
+    \\        if (bytes[i] > max_bytes) {
+    \\            max_bytes = bytes[i];
+    \\        }
+    \\    }
+    \\    printf("\nSize classes\n");
+    \\    sx__rule("─", 78);
+    \\    for (i = 0; i < 5; i++) {
+    \\        char count_buf[32];
+    \\        char size_buf[32];
+    \\        sx__fmt_count(count_buf, sizeof(count_buf), counts[i]);
+    \\        sx__fmt_bytes(size_buf, sizeof(size_buf), bytes[i]);
+    \\        int fill = (int)((double)bytes[i] / (double)max_bytes * 28.0 + 0.5);
+    \\        int bi;
+    \\        printf("  %-10s ", names[i]);
+    \\        for (bi = 0; bi < 28; bi++) {
+    \\            fputs(bi < fill ? "█" : "░", stdout);
+    \\        }
+    \\        printf(" %9s live  %9s\n", count_buf, size_buf);
+    \\    }
+    \\}
+    \\
+    \\static void sx__heap_map(void) {
+    \\    if (sx_heap_live_count == 0) {
+    \\        printf("\nHeap map\n");
+    \\        sx__rule("─", 78);
+    \\        printf("  no live allocations\n");
+    \\        return;
+    \\    }
+    \\    long long count = 0;
+    \\    sx_heap_block* b;
+    \\    for (b = sx_heap_head; b; b = b->next) {
+    \\        count++;
+    \\    }
+    \\    sx_heap_block** blocks = (sx_heap_block**)malloc((size_t)count * sizeof(sx_heap_block*));
+    \\    if (!blocks) {
+    \\        return;
+    \\    }
+    \\    long long i = 0;
+    \\    for (b = sx_heap_head; b; b = b->next) {
+    \\        blocks[i++] = b;
+    \\    }
+    \\    qsort(blocks, (size_t)count, sizeof(sx_heap_block*), sx__block_cmp);
+    \\    unsigned long long raw_base = (unsigned long long)(uintptr_t)(blocks[0] + 1);
+    \\    unsigned long long end = (unsigned long long)(uintptr_t)(blocks[count - 1] + 1) + blocks[count - 1]->size;
+    \\    unsigned long long cell = 8192ULL;
+    \\    unsigned long long base = raw_base & ~(cell - 1ULL);
+    \\    long long width = 48;
+    \\    long long rows = 1;
+    \\    for (;;) {
+    \\        unsigned long long span = end - base;
+    \\        unsigned long long cells = (span + cell - 1) / cell;
+    \\        rows = (long long)((cells + (unsigned long long)width - 1) / (unsigned long long)width);
+    \\        if (rows <= 12 || cell >= (16ULL * 1024ULL * 1024ULL)) {
+    \\            break;
+    \\        }
+    \\        cell *= 2;
+    \\        base = raw_base & ~(cell - 1ULL);
+    \\    }
+    \\    long long cells_total = rows * width;
+    \\    unsigned long long* used = (unsigned long long*)calloc((size_t)cells_total, sizeof(unsigned long long));
+    \\    if (!used) {
+    \\        free(blocks);
+    \\        return;
+    \\    }
+    \\    for (i = 0; i < count; i++) {
+    \\        unsigned long long start = (unsigned long long)(uintptr_t)(blocks[i] + 1);
+    \\        unsigned long long finish = start + blocks[i]->size;
+    \\        long long c0 = (long long)((start - base) / cell);
+    \\        long long c1 = (long long)((finish - 1 - base) / cell);
+    \\        if (c0 < 0) c0 = 0;
+    \\        if (c1 >= cells_total) c1 = cells_total - 1;
+    \\        long long c;
+    \\        for (c = c0; c <= c1; c++) {
+    \\            unsigned long long cell_start = base + (unsigned long long)c * cell;
+    \\            unsigned long long cell_end = cell_start + cell;
+    \\            unsigned long long a = start > cell_start ? start : cell_start;
+    \\            unsigned long long z = finish < cell_end ? finish : cell_end;
+    \\            if (z > a) {
+    \\                used[c] += z - a;
+    \\            }
+    \\        }
+    \\    }
+    \\    printf("\nHeap map  (each cell = ");
+    \\    char cell_buf[32];
+    \\    sx__fmt_bytes(cell_buf, sizeof(cell_buf), cell);
+    \\    printf("%s, %lld cells per row)\n", cell_buf, width);
+    \\    sx__rule("─", 78);
+    \\    long long r;
+    \\    for (r = 0; r < rows; r++) {
+    \\        printf("0x%012llx  ", (unsigned long long)(base + (unsigned long long)r * (unsigned long long)width * cell));
+    \\        long long c;
+    \\        for (c = 0; c < width; c++) {
+    \\            long long idx = r * width + c;
+    \\            unsigned long long u = idx < cells_total ? used[idx] : 0;
+    \\            if (u == 0) {
+    \\                fputs("·", stdout);
+    \\            } else if (u * 100ULL >= cell * 90ULL) {
+    \\                fputs("█", stdout);
+    \\            } else if (u * 100ULL >= cell * 35ULL) {
+    \\                fputs("▓", stdout);
+    \\            } else {
+    \\                fputs("░", stdout);
+    \\            }
+    \\        }
+    \\        fputc('\n', stdout);
+    \\    }
+    \\    sx__rule("─", 78);
+    \\    printf("█ >90%%   ▓ >35%%   ░ used   · free\n");
+    \\    free(used);
+    \\    free(blocks);
+    \\}
+    \\
+    \\static void sx__heap_fragmentation(void) {
+    \\    if (sx_heap_live_count == 0) {
+    \\        printf("Fragmentation: 0.0%%   largest free gap: 0 B   free gaps: 0\n");
+    \\        return;
+    \\    }
+    \\    long long count = 0;
+    \\    sx_heap_block* b;
+    \\    for (b = sx_heap_head; b; b = b->next) {
+    \\        count++;
+    \\    }
+    \\    sx_heap_block** blocks = (sx_heap_block**)malloc((size_t)count * sizeof(sx_heap_block*));
+    \\    if (!blocks) {
+    \\        return;
+    \\    }
+    \\    long long i = 0;
+    \\    for (b = sx_heap_head; b; b = b->next) {
+    \\        blocks[i++] = b;
+    \\    }
+    \\    qsort(blocks, (size_t)count, sizeof(sx_heap_block*), sx__block_cmp);
+    \\    unsigned long long base = (unsigned long long)(uintptr_t)(blocks[0] + 1);
+    \\    unsigned long long end = (unsigned long long)(uintptr_t)(blocks[count - 1] + 1) + blocks[count - 1]->size;
+    \\    unsigned long long span = end - base;
+    \\    unsigned long long biggest = 0;
+    \\    long long gaps = 0;
+    \\    for (i = 1; i < count; i++) {
+    \\        unsigned long long prev_end = (unsigned long long)(uintptr_t)(blocks[i - 1] + 1) + blocks[i - 1]->size;
+    \\        unsigned long long start = (unsigned long long)(uintptr_t)(blocks[i] + 1);
+    \\        if (start > prev_end) {
+    \\            unsigned long long gap = start - prev_end;
+    \\            if (gap > biggest) {
+    \\                biggest = gap;
+    \\            }
+    \\            if (gap >= 1024ULL) {
+    \\                gaps++;
+    \\            }
+    \\        }
+    \\    }
+    \\    double frag = span > 0 ? (1.0 - (double)sx_heap_live_bytes / (double)span) * 100.0 : 0.0;
+    \\    if (frag < 0.0) frag = 0.0;
+    \\    char big_buf[32];
+    \\    sx__fmt_bytes(big_buf, sizeof(big_buf), biggest);
+    \\    printf("Fragmentation: %.1f%%   largest free gap: %s   free gaps: %lld\n", frag, big_buf, gaps);
+    \\    free(blocks);
+    \\}
+    \\
+    \\static void sx__heap_timeline(double end) {
+    \\    if (sx_heap_sample_n < 2) {
+    \\        return;
+    \\    }
+    \\    double first = sx_heap_sample_t[0];
+    \\    double last = sx_heap_sample_t[sx_heap_sample_n - 1];
+    \\    double span = last - first;
+    \\    if (span <= 0.0) {
+    \\        span = 0.001;
+    \\    }
+    \\    int width = 60;
+    \\    int height = 7;
+    \\    unsigned long long maxv = 1;
+    \\    long long i;
+    \\    for (i = 0; i < sx_heap_sample_n; i++) {
+    \\        if (sx_heap_sample_v[i] > maxv) {
+    \\            maxv = sx_heap_sample_v[i];
+    \\        }
+    \\    }
+    \\    unsigned long long* cols = (unsigned long long*)calloc((size_t)width, sizeof(unsigned long long));
+    \\    if (!cols) {
+    \\        return;
+    \\    }
+    \\    int c;
+    \\    for (c = 0; c < width; c++) {
+    \\        long long at = (long long)((double)c * (double)(sx_heap_sample_n - 1) / (double)(width - 1) + 0.5);
+    \\        if (at < 0) at = 0;
+    \\        if (at >= sx_heap_sample_n) at = sx_heap_sample_n - 1;
+    \\        cols[c] = sx_heap_sample_v[at];
+    \\    }
+    \\    printf("\nLive heap over time\n");
+    \\    sx__rule("─", 78);
+    \\    char top_buf[32];
+    \\    char mid_buf[32];
+    \\    sx__fmt_bytes(top_buf, sizeof(top_buf), maxv);
+    \\    sx__fmt_bytes(mid_buf, sizeof(mid_buf), maxv / 2);
+    \\    int r;
+    \\    for (r = height - 1; r >= 0; r--) {
+    \\        if (r == height - 1) {
+    \\            printf("%9s ┤", top_buf);
+    \\        } else if (r == height / 2) {
+    \\            printf("%9s │", mid_buf);
+    \\        } else if (r == 0) {
+    \\            printf("%9s ┼", "0");
+    \\        } else {
+    \\            printf("%9s │", "");
+    \\        }
+    \\        for (c = 0; c < width; c++) {
+    \\            int level = (int)((double)cols[c] / (double)maxv * (double)height + 0.5);
+    \\            if (level > height) level = height;
+    \\            if (r < level) {
+    \\                fputs("█", stdout);
+    \\            } else {
+    \\                fputc(' ', stdout);
+    \\            }
+    \\        }
+    \\        fputc('\n', stdout);
+    \\    }
+    \\    printf("%9s └", "");
+    \\    for (c = 0; c < width; c++) {
+    \\        fputs("─", stdout);
+    \\    }
+    \\    fputc('\n', stdout);
+    \\    char start_buf[32];
+    \\    char end_buf[32];
+    \\    char mid_t_buf[32];
+    \\    sx__fmt_time(start_buf, sizeof(start_buf), 0.0);
+    \\    sx__fmt_time(end_buf, sizeof(end_buf), end);
+    \\    sx__fmt_time(mid_t_buf, sizeof(mid_t_buf), end / 2.0);
+    \\    printf("%11s%-20s%-20s%s\n", "", start_buf, mid_t_buf, end_buf);
+    \\    int peak_col = (int)((double)(sx_heap_peak_time - first) / span * (double)(width - 1) + 0.5);
+    \\    if (peak_col < 0) peak_col = 0;
+    \\    if (peak_col >= width) peak_col = width - 1;
+    \\    printf("%11s%*s▲ peak @ ", "", peak_col, "");
+    \\    char peak_t[32];
+    \\    sx__fmt_time(peak_t, sizeof(peak_t), sx_heap_peak_time);
+    \\    printf("%s", peak_t);
+    \\    if (sx_heap_peak_owner) {
+    \\        printf(" (%s)", sx_heap_peak_owner);
+    \\    }
+    \\    fputc('\n', stdout);
+    \\    free(cols);
+    \\}
+    \\
+    \\static void sx__heap_report(double end) {
+    \\    char elapsed[32];
+    \\    char live[32];
+    \\    char peak[32];
+    \\    char mapped[32];
+    \\    char total[32];
+    \\    sx__fmt_time(elapsed, sizeof(elapsed), end);
+    \\    sx__fmt_bytes(live, sizeof(live), sx_heap_live_bytes);
+    \\    sx__fmt_bytes(peak, sizeof(peak), sx_heap_peak_bytes);
+    \\    unsigned long long span = 0;
+    \\    if (sx_heap_span_hi > sx_heap_span_lo) {
+    \\        span = sx_heap_span_hi - sx_heap_span_lo;
+    \\    }
+    \\    sx__fmt_bytes(mapped, sizeof(mapped), span);
+    \\    sx__fmt_count(total, sizeof(total), sx_heap_total_allocs);
+    \\    printf("\nHeap  ·  snapshot at exit (%s)\n\n", elapsed);
+    \\    char frees[32];
+    \\    sx__fmt_count(frees, sizeof(frees), sx_heap_total_frees);
+    \\    printf("  live %s   peak %s   mapped ~%s   allocations %s   frees %s\n",
+    \\        live, peak, mapped, total, frees);
+    \\    if (sx_heap_bad_frees > 0) {
+    \\        printf("  invalid frees: %lld\n", sx_heap_bad_frees);
+    \\    }
+    \\    sx__heap_map();
+    \\    sx__heap_size_classes();
+    \\    sx__heap_fragmentation();
+    \\    if (sx_heap_sample_n >= 2) {
+    \\        sx__heap_timeline(end);
+    \\    }
+    \\
+    \\    long long site_count = 0;
+    \\    sx_site* sites = sx__collect_sites(&site_count);
+    \\    if (sites && site_count > 0) {
+    \\        qsort(sites, (size_t)site_count, sizeof(sx_site), sx__site_cmp);
+    \\        printf("\nTop allocation sites (by live bytes)\n");
+    \\        sx__rule("─", 78);
+    \\        printf("%-28s %-18s %10s %9s %8s %7s\n", "Function", "Site", "Live", "Count", "Avg", "% heap");
+    \\        long long shown = site_count < 10 ? site_count : 10;
+    \\        long long i;
+    \\        for (i = 0; i < shown; i++) {
+    \\            char bytes_buf[32];
+    \\            char count_buf[32];
+    \\            char avg_buf[32];
+    \\            char site_buf[64];
+    \\            sx__fmt_bytes(bytes_buf, sizeof(bytes_buf), sites[i].bytes);
+    \\            sx__fmt_count(count_buf, sizeof(count_buf), sites[i].count);
+    \\            sx__fmt_bytes(avg_buf, sizeof(avg_buf), sites[i].count ? sites[i].bytes / (unsigned long long)sites[i].count : 0);
+    \\            snprintf(site_buf, sizeof(site_buf), "%s:%lld", sx__base_name(sites[i].file), sites[i].line);
+    \\            double pct = sx_heap_live_bytes ? (double)sites[i].bytes / (double)sx_heap_live_bytes * 100.0 : 0.0;
+    \\            printf("%-28.28s %-18.18s %10s %9s %8s %6.1f%%\n",
+    \\                sites[i].owner ? sites[i].owner : "<runtime>",
+    \\                site_buf, bytes_buf, count_buf, avg_buf, pct);
+    \\        }
+    \\        sx__rule("─", 78);
+    \\        printf("\nLeaks at exit (unfreed allocations)\n");
+    \\        sx__rule("─", 78);
+    \\        for (i = 0; i < shown; i++) {
+    \\            char count_buf[32];
+    \\            char bytes_buf[32];
+    \\            char site_buf[64];
+    \\            sx__fmt_count(count_buf, sizeof(count_buf), sites[i].count);
+    \\            sx__fmt_bytes(bytes_buf, sizeof(bytes_buf), sites[i].bytes);
+    \\            snprintf(site_buf, sizeof(site_buf), "%s:%lld", sx__base_name(sites[i].file), sites[i].line);
+    \\            printf("  %8s blocks  %9s   %-24.24s  %s:%lld\n",
+    \\                count_buf, bytes_buf,
+    \\                sites[i].owner ? sites[i].owner : "<runtime>",
+    \\                sx__base_name(sites[i].file), sites[i].line);
+    \\        }
+    \\        char total_count[32];
+    \\        char total_bytes[32];
+    \\        sx__fmt_count(total_count, sizeof(total_count), sx_heap_live_count);
+    \\        sx__fmt_bytes(total_bytes, sizeof(total_bytes), sx_heap_live_bytes);
+    \\        printf("  Total unfreed: %s in %s blocks\n", total_bytes, total_count);
+    \\        sx__rule("─", 78);
+    \\        free(sites);
+    \\    }
+    \\}
+    \\#endif
+    \\
+    \\static void __sx_prof_finish(void) {
+    \\    double end = sx__prof_now();
+    \\#if defined(SX_PROF_SHOW) || defined(SX_HEAP_SHOW)
+    \\    fflush(stdout);
+    \\#endif
+    \\#ifdef SX_PROF_SHOW
+    \\    sx__prof_report(end);
+    \\#endif
+    \\#ifdef SX_HEAP_SHOW
+    \\    if (sx_heap_sample_n > 0) {
+    \\        sx__heap_sample_add(sx__heap_clock(), sx_heap_live_bytes);
+    \\    }
+    \\    sx__heap_report(sx__heap_clock());
+    \\#endif
+    \\    fflush(stdout);
+    \\}
+    \\
+}
+
 /// C runtime used by -leak-check. This is only emitted when the flag is set.
 pub fn leak_runtime_c_source() str.StringView = trust {
     return \\
@@ -2546,13 +3508,19 @@ fn cg_build_c_shim(ctx: ref CgCtx) ref u8 = trust {
     val want_darwin_compat: bool = !runtime_is_freestanding()
     && platform_matches_with_target(c"darwin", ctx.src_target)
     val want_headers: bool = n_consts != 0 || ctx.alloc_runtime || n_adapters != 0
-    || ctx.leak_check || want_darwin_compat
+    || ctx.leak_check || ctx.profile || ctx.heap_viz || want_darwin_compat
     if !want_headers && !want_panic {
         return c""
     }
 
     // Headers such as dbghelp.h depend on windows.h being included first.
     val sb: ref void = builder.StringBuilder.new()
+    if (ctx.profile || ctx.heap_viz) && !runtime_is_freestanding() {
+        builder.StringBuilder.append_cstr(
+            sb,
+            c"#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n"
+        )
+    }
     if want_headers && !runtime_is_freestanding() {
         builder.StringBuilder.append_cstr(
             sb,
@@ -2573,7 +3541,15 @@ fn cg_build_c_shim(ctx: ref CgCtx) ref u8 = trust {
             \\
         )
     }
-    if ctx.leak_check {
+    if ctx.profile || ctx.heap_viz {
+        if ctx.profile {
+            builder.StringBuilder.append_cstr(sb, c"#define SX_PROF_SHOW 1\n")
+        }
+        if ctx.heap_viz {
+            builder.StringBuilder.append_cstr(sb, c"#define SX_HEAP_SHOW 1\n")
+        }
+        builder.StringBuilder.append(sb, instrumentation_runtime_c_source())
+    } elif ctx.leak_check {
         builder.StringBuilder.append(sb, leak_runtime_c_source())
     }
     if ctx.alloc_runtime {
@@ -19619,6 +20595,29 @@ fn is_std_child_name(name: ref u8) bool = trust {
     || cstr.cmp(name, c"encoding") == 0
 }
 
+fn cg_prof_is_runtime_symbol(name: ref u8) bool = trust {
+    if cstr.starts_with(name, c"__sx_") {
+        return true
+    }
+    if cstr.starts_with(name, c"sx_") && !cstr.starts_with(name, c"sx__") {
+        return true
+    }
+    if cstr.starts_with(name, c"sxqbe_") || cstr.starts_with(name, c"panic_rt_") {
+        return true
+    }
+    return false
+}
+
+fn cg_prof_is_user_source(file: ref u8) bool = trust {
+    if file == none || cstr.len(file) == 0 {
+        return false
+    }
+    if cstr.contains(file, c"spectrelib/") || cstr.contains(file, c"spectrelib\\") {
+        return false
+    }
+    return true
+}
+
 fn gen_fn_prefixed(ctx: mut ref CgCtx, fn_node: ref parser.Node, mod_prefix: ref u8) void = trust {
     val public: i64 = fn_node.d0 as i64
     val ns: ref u8 = parser.node_str_raw(fn_node.d1)
@@ -19669,6 +20668,13 @@ fn gen_fn_prefixed(ctx: mut ref CgCtx, fn_node: ref parser.Node, mod_prefix: ref
     ctx.current_fn_display = display
     ctx.current_fn_file = ctx.current_filename
     ctx.current_fn_line = fn_node.line
+    if (ctx.profile || ctx.heap_viz)
+    && (ctx.vprof || cg_prof_is_user_source(ctx.current_filename))
+    && !cg_prof_is_runtime_symbol(mangled)
+    && !parser.fn_is_variadic(fn_node) {
+        @append(ctx.prof_wrap_names, mangled)
+        @append(ctx.prof_wrap_displays, display)
+    }
     val saved_module_prefix = ctx.current_module_prefix
     if cstr.cmp(mod_prefix, c"") != 0 || cstr.cmp(saved_module_prefix, c"") == 0 {
         ctx.current_module_prefix = mod_prefix
@@ -21803,6 +22809,233 @@ fn cg_hoist_qbe_allocs(qbe: ref u8) ref u8 = trust {
     return result
 }
 
+fn cg_prof_find_char(s: ref u8, from: i64, ch: i64) i64 = trust {
+    val n: i64 = cstr.len(s)
+    val i: mut i64 = from
+    for {
+        if i >= n {
+            break
+        }
+        if @load8(@ptradd(s, i)) as i64 == ch {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+fn cg_prof_trim(s: ref u8) ref u8 = trust {
+    val n: i64 = cstr.len(s)
+    val a: mut i64 = 0
+    for {
+        if a >= n {
+            break
+        }
+        val c: i64 = @load8(@ptradd(s, a)) as i64
+        if c != 32 && c != 9 && c != 13 {
+            break
+        }
+        a++
+    }
+    val b: mut i64 = n
+    for {
+        if b <= a {
+            break
+        }
+        val c: i64 = @load8(@ptradd(s, b - 1)) as i64
+        if c != 32 && c != 9 && c != 13 {
+            break
+        }
+        b--
+    }
+    return cstr.substr(s, a, b - a)
+}
+
+fn cg_prof_wrap_index(ctx: ref CgCtx, name: ref u8) i64 = trust {
+    val count: i64 = @len(ctx.prof_wrap_names) as i64
+    val i: mut i64 = 0
+    for {
+        if i >= count {
+            break
+        }
+        val n_opt = @get(ctx.prof_wrap_names, i as usize)
+        if n_opt is some n {
+            if cstr.cmp(n as ref u8, name) == 0 {
+                return i
+            }
+        }
+        i++
+    }
+    return -1
+}
+
+fn cg_prof_append_call_args(out: ref void, params: ref u8) void = trust {
+    builder.StringBuilder.append_cstr(out, params)
+}
+
+/// Rename instrumented QBE functions and append enter/exit wrappers that keep
+/// the original symbol names.  Only functions collected during codegen are
+/// wrapped, so runtime helpers and (by default) the standard library stay out
+/// of the profile.
+fn cg_instrument_qbe(ctx: ref CgCtx, qbe: ref u8) ref u8 = trust {
+    val out: ref void = builder.StringBuilder.new()
+    val wraps: ref void = builder.StringBuilder.new()
+    val datas: ref void = builder.StringBuilder.new()
+    val n: i64 = cstr.len(qbe)
+    val i: mut i64 = 0
+    val ls: mut i64 = 0
+    for {
+        if i > n {
+            break
+        }
+        val at_end: bool = i == n
+        if at_end && i == ls {
+            break
+        }
+        val c: i64 = cg_qbe_char_at(qbe, i, at_end)
+        if cg_qbe_is_line_end(c, at_end) {
+            val line: ref u8 = cstr.substr(qbe, ls, i - ls)
+            val is_header: bool = cg_qbe_is_fn_header(line)
+            val is_export: bool = cstr.starts_with(line, c"export function ")
+            val hs: mut i64 = 9
+            if is_export {
+                hs = 16
+            }
+            val dollar: mut i64 = -1
+            val open: mut i64 = -1
+            val close: mut i64 = -1
+            if is_header {
+                dollar = cg_prof_find_char(line, hs, 36)
+                if dollar >= 0 {
+                    open = cg_prof_find_char(line, dollar, 40)
+                }
+                if open >= 0 {
+                    close = cg_prof_find_char(line, open, 41)
+                }
+            }
+            val instrument: mut bool = false
+            val wrap_idx: mut i64 = -1
+            val name: mut ref u8 = c""
+            val params: mut ref u8 = c""
+            val ret: mut ref u8 = c""
+            val ret_raw: mut ref u8 = c""
+            if dollar >= 0 && open >= 0 && close >= 0 {
+                name = cstr.substr(line, dollar + 1, open - dollar - 1)
+                params = cstr.substr(line, open + 1, close - open - 1)
+                ret_raw = cstr.substr(line, hs, dollar - hs)
+                ret = cg_prof_trim(ret_raw)
+                wrap_idx = cg_prof_wrap_index(ctx, name)
+                if wrap_idx >= 0 && !cstr.contains(params, c"...") {
+                    instrument = true
+                }
+            }
+            if instrument {
+                val impl_name: ref u8 = @fmtalloc("__sx_prof_impl_{s}", {name})
+                builder.StringBuilder.append_cstr(out, c"function ")
+                if cstr.len(ret) > 0 {
+                    builder.StringBuilder.append_cstr(out, ret)
+                    builder.StringBuilder.append_char(out, 32 as u8)
+                }
+                builder.StringBuilder.append_char(out, 36 as u8)
+                builder.StringBuilder.append_cstr(out, impl_name)
+                builder.StringBuilder.append_char(out, 40 as u8)
+                cg_prof_append_call_args(out, params)
+                builder.StringBuilder.append_cstr(out, c") {\n")
+
+                if is_export {
+                    builder.StringBuilder.append_cstr(wraps, c"export ")
+                }
+                builder.StringBuilder.append_cstr(wraps, c"function ")
+                if cstr.len(ret) > 0 {
+                    builder.StringBuilder.append_cstr(wraps, ret)
+                    builder.StringBuilder.append_char(wraps, 32 as u8)
+                }
+                builder.StringBuilder.append_char(wraps, 36 as u8)
+                builder.StringBuilder.append_cstr(wraps, name)
+                builder.StringBuilder.append_char(wraps, 40 as u8)
+                cg_prof_append_call_args(wraps, params)
+                builder.StringBuilder.append_cstr(wraps, c") {\n@start\n    call $__sx_prof_enter(l $__sx_prof_name_")
+                val idx_buf: ref u8 = allocators.ScopedArena.alloc_or_none(
+                    ctx.arena,
+                    32 as usize
+                ) as ref u8
+                @snprintf(idx_buf, 32, "{lld}", {wrap_idx})
+                builder.StringBuilder.append_cstr(wraps, idx_buf)
+                builder.StringBuilder.append_cstr(wraps, c")\n")
+                if cstr.len(ret) > 0 {
+                    builder.StringBuilder.append_cstr(wraps, c"    %sx_prof_r =")
+                    builder.StringBuilder.append_cstr(wraps, ret)
+                    builder.StringBuilder.append_cstr(wraps, c" call $")
+                    builder.StringBuilder.append_cstr(wraps, impl_name)
+                    builder.StringBuilder.append_char(wraps, 40 as u8)
+                    cg_prof_append_call_args(wraps, params)
+                    builder.StringBuilder.append_cstr(wraps, c")\n")
+                } else {
+                    builder.StringBuilder.append_cstr(wraps, c"    call $")
+                    builder.StringBuilder.append_cstr(wraps, impl_name)
+                    builder.StringBuilder.append_char(wraps, 40 as u8)
+                    cg_prof_append_call_args(wraps, params)
+                    builder.StringBuilder.append_cstr(wraps, c")\n")
+                }
+                builder.StringBuilder.append_cstr(wraps, c"    call $__sx_prof_exit(l $__sx_prof_name_")
+                builder.StringBuilder.append_cstr(wraps, idx_buf)
+                builder.StringBuilder.append_cstr(wraps, c")\n")
+                if cstr.len(ret) > 0 {
+                    builder.StringBuilder.append_cstr(wraps, c"    ret %sx_prof_r\n}\n")
+                } else {
+                    builder.StringBuilder.append_cstr(wraps, c"    ret\n}\n")
+                }
+
+                val display_opt = @get(ctx.prof_wrap_displays, wrap_idx as usize)
+                val display: mut ref u8 = name
+                if display_opt is some d {
+                    display = d as ref u8
+                }
+                builder.StringBuilder.append_cstr(datas, c"data $__sx_prof_name_")
+                builder.StringBuilder.append_cstr(datas, idx_buf)
+                builder.StringBuilder.append_cstr(datas, c" = { b \"")
+                builder.StringBuilder.append_cstr(datas, display)
+                builder.StringBuilder.append_cstr(datas, c"\", b 0 }\n")
+                @free(impl_name)
+            } else {
+                cg_append_qbe_line(out, line)
+            }
+            if name != none && cstr.len(name) > 0 {
+                @free(name)
+            }
+            if params != none && cstr.len(params) > 0 {
+                @free(params)
+            }
+            if ret != none && cstr.len(ret) > 0 {
+                @free(ret)
+            }
+            if ret_raw != none && cstr.len(ret_raw) > 0 {
+                @free(ret_raw)
+            }
+            @free(line)
+            if at_end {
+                break
+            }
+            ls = i + 1
+        }
+        i++
+    }
+    val wbuilt: ref void = builder.StringBuilder.build(wraps)
+    builder.StringBuilder.append_cstr(out, ostr.as_cstr(wbuilt))
+    builder.StringBuilder.free(wraps)
+    @free(wbuilt)
+    val dbuilt: ref void = builder.StringBuilder.build(datas)
+    builder.StringBuilder.append_cstr(out, ostr.as_cstr(dbuilt))
+    builder.StringBuilder.free(datas)
+    @free(dbuilt)
+    val built: ref void = builder.StringBuilder.build(out)
+    val result: ref u8 = ostr.as_cstr(built)
+    builder.StringBuilder.free(out)
+    @free(built)
+    @free(qbe)
+    return result
+}
+
 fn cg_finish_qbe(ctx: mut ref CgCtx) ref u8 = trust {
     val mono_built: ref void = builder.StringBuilder.build(ctx.mono_sb)
     val mono_str: ref u8 = ostr.as_cstr(mono_built)
@@ -21849,7 +23082,11 @@ fn cg_finish_qbe(ctx: mut ref CgCtx) ref u8 = trust {
     val result: ref u8 = ostr.as_cstr(built)
     builder.StringBuilder.free(cg_sb(ctx))
     @free(built)
-    return cg_hoist_qbe_allocs(result)
+    val hoisted: ref u8 = cg_hoist_qbe_allocs(result)
+    if ctx.profile || ctx.heap_viz {
+        return cg_instrument_qbe(ctx, hoisted)
+    }
+    return hoisted
 }
 
 /// Main entry for the resolved module tree.
@@ -21859,6 +23096,9 @@ pub fn gen_module_resolved(
     release_mode: bool,
     src_target: ref u8,
     leak_check: bool,
+    profile: bool,
+    heap_viz: bool,
+    vprof: bool,
     emit_dbg: bool
 ) ref CgOutput = trust {
     val ctx: mut ref CgCtx = cg_new()
@@ -21869,6 +23109,9 @@ pub fn gen_module_resolved(
     }
     ctx.release_mode = release_mode
     ctx.leak_check = leak_check
+    ctx.profile = profile
+    ctx.heap_viz = heap_viz
+    ctx.vprof = vprof
     ctx.emit_dbg = emit_dbg
     ctx.src_target = src_target
     ctx.panic_present = module.module_tree_has_file(
@@ -22227,6 +23470,9 @@ pub fn gen_module_resolved_test(
     release_mode: bool,
     src_target: ref u8,
     leak_check: bool,
+    profile: bool,
+    heap_viz: bool,
+    vprof: bool,
     emit_dbg: bool
 ) ref CgOutput = trust {
     val ctx: mut ref CgCtx = cg_new()
@@ -22237,6 +23483,9 @@ pub fn gen_module_resolved_test(
     }
     ctx.release_mode = release_mode
     ctx.leak_check = leak_check
+    ctx.profile = profile
+    ctx.heap_viz = heap_viz
+    ctx.vprof = vprof
     ctx.emit_dbg = emit_dbg
     ctx.src_target = src_target
     ctx.panic_present = module.module_tree_has_file(

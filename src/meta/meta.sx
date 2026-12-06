@@ -28,6 +28,8 @@ pub fn print_usage() void = {
     stdio.puts("  fmt     <path>       Format .sx files or directories in place")
     stdio.puts("  critic  <path>       Point out antipatterns in .sx files")
     stdio.puts("  test    <path>       Run tests in a .sx file or directory")
+    stdio.puts("  prof    <input.sx>   Compile and run with function profiling")
+    stdio.puts("  hv      <input.sx>   Compile and run with heap visualization")
     stdio.puts("  build   <config>     Build using a config from sx.mod")
     stdio.puts("  run     <input.sx>   Compile and immediately run a program")
     stdio.puts("  check   <input.sx>   Check syntax without compiling")
@@ -63,6 +65,9 @@ pub fn print_usage() void = {
     stdio.puts("  -link-obj:<file>     Link an extra object file into the output")
     stdio.puts("  -show-cmd            Show the command used for linking")
     stdio.puts("  -leak-check          Track allocations and enable the @dumpmemleaks intrinsic")
+    stdio.puts("  -profile             Instrument user functions and print a timing report")
+    stdio.puts("  -hv                  Track allocations and print a heap snapshot at exit")
+    stdio.puts("  -vprof               Include standard library functions in profiling")
     stdio.puts("  -release             Build in release mode")
     stdio.puts("  -native              Optimize the selected backend for the host CPU")
     stdio.puts("  -unroll              Enable aggressive loop unrolling in the alt backend")
@@ -168,6 +173,40 @@ pub fn print_help(topic: str.StringView) i32 = trust {
         stdio.puts("options:")
         stdio.puts("  -test-depth:<n>  Maximum recursion depth (default: 25)")
         stdio.puts("  -h, -help        Show this help message")
+        return 0
+    }
+
+    if str.eql_cstr(topic, c"prof") {
+        stdio.puts("prof - Compile and run a program with function profiling")
+        stdio.puts("")
+        stdio.puts("usage:")
+        stdio.puts("  spectre prof <input.sx> [options]")
+        stdio.puts("")
+        stdio.puts("The program is compiled with the hosted runtime, executed, and a")
+        stdio.puts("per-function call/time summary is printed when it exits. Project")
+        stdio.puts("source is instrumented by default; pass -vprof to include standard")
+        stdio.puts("library functions as well.")
+        stdio.puts("")
+        stdio.puts("options:")
+        stdio.puts("  -vprof       Instrument and report standard library functions")
+        stdio.puts("  -h, -help    Show this help message")
+        return 0
+    }
+
+    if str.eql_cstr(topic, c"hv") {
+        stdio.puts("hv - Compile and run a program with heap visualization")
+        stdio.puts("")
+        stdio.puts("usage:")
+        stdio.puts("  spectre hv <input.sx> [options]")
+        stdio.puts("")
+        stdio.puts("The program is compiled with allocation tracking and the hosted")
+        stdio.puts("runtime, executed, and a heap snapshot is printed when it exits.")
+        stdio.puts("The snapshot includes a heap map, size-class histogram, allocation")
+        stdio.puts("sites, a live-heap timeline, and unfreed allocations.")
+        stdio.puts("")
+        stdio.puts("options:")
+        stdio.puts("  -vprof       Also instrument standard library functions")
+        stdio.puts("  -h, -help    Show this help message")
         return 0
     }
 
@@ -509,6 +548,33 @@ pub fn print_help(topic: str.StringView) i32 = trust {
             "-leak-check",
             "Route allocations made by @alloc through the leak tracker and enable the @dumpmemleaks intrinsic.",
             "spectre <input.sx> -leak-check"
+        )
+        return 0
+    }
+
+    if str.eql_cstr(topic, c"-profile") {
+        print_flag_help(
+            "-profile",
+            "Instrument user functions and print a per-function timing report when the program exits. Requires the hosted runtime.",
+            "spectre <input.sx> -profile"
+        )
+        return 0
+    }
+
+    if str.eql_cstr(topic, c"-hv") {
+        print_flag_help(
+            "-hv",
+            "Track allocations and print a heap map, size-class histogram, allocation sites, timeline, and unfreed blocks when the program exits. Requires the hosted runtime.",
+            "spectre <input.sx> -hv"
+        )
+        return 0
+    }
+
+    if str.eql_cstr(topic, c"-vprof") {
+        print_flag_help(
+            "-vprof",
+            "Also instrument standard library functions when profiling or visualizing the heap.",
+            "spectre <input.sx> -profile -vprof"
         )
         return 0
     }

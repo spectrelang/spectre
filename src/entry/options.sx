@@ -23,6 +23,9 @@ pub type Options = {
     show_cmd: mut bool
     test_mode: mut bool
     leak_check: mut bool
+    profile: mut bool
+    heap_viz: mut bool
+    vprof: mut bool
     release_mode: mut bool
     native_mode: mut bool
     unroll_mode: mut bool
@@ -226,6 +229,16 @@ pub fn parse(
                 arg_i++
             } elif cstr.cmp(arg, c"-leak-check") == 0 {
                 opts.leak_check = true
+                arg_i++
+            } elif cstr.cmp(arg, c"-profile") == 0 {
+                opts.profile = true
+                arg_i++
+            } elif cstr.cmp(arg, c"-hv") == 0
+            || cstr.cmp(arg, c"-heap") == 0 {
+                opts.heap_viz = true
+                arg_i++
+            } elif cstr.cmp(arg, c"-vprof") == 0 {
+                opts.vprof = true
                 arg_i++
             } elif cstr.cmp(arg, c"-loud") == 0 || cstr.cmp(arg, c"-l") == 0 {
                 opts.quiet = false

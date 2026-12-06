@@ -88,6 +88,16 @@ fn resolve_runtime(ctx: mut ref context.Context) bool = trust {
     if ctx.opts.dynamic_linking || ctx.opts.build_dll || ctx.opts.bootstrap_mode {
         ctx.runtime_mode = c"hosted"
     }
+    if ctx.opts.profile || ctx.opts.heap_viz {
+        if cstr.len(ctx.opts.runtime_spec) == 0 {
+            ctx.runtime_mode = c"hosted"
+        }
+        if builds.runtime_is_freestanding(ctx.runtime_mode) {
+            diag.puts_error_label()
+            stdio.puts(" profiling and heap visualization require -runtime:hosted\n")
+            return false
+        }
+    }
     if !ctx.cross_target
     && builds.target_is_windows(ctx.target_platform)
     && builds.runtime_is_freestanding(ctx.runtime_mode) {
@@ -310,7 +320,10 @@ fn generate_qbe(ctx: mut ref context.Context) void = trust {
             ctx.root_mod,
             ctx.opts.release_mode,
             ctx.opts.src_target,
-            ctx.opts.leak_check,
+            ctx.opts.leak_check || ctx.opts.heap_viz,
+            ctx.opts.profile,
+            ctx.opts.heap_viz,
+            ctx.opts.vprof,
             !ctx.opts.release_mode
         )
         ctx.qbe_ir = cg_out.qbe
@@ -320,7 +333,10 @@ fn generate_qbe(ctx: mut ref context.Context) void = trust {
             ctx.root_mod,
             ctx.opts.release_mode,
             ctx.opts.src_target,
-            ctx.opts.leak_check,
+            ctx.opts.leak_check || ctx.opts.heap_viz,
+            ctx.opts.profile,
+            ctx.opts.heap_viz,
+            ctx.opts.vprof,
             !ctx.opts.release_mode
         )
         ctx.qbe_ir = cg_out.qbe

@@ -91,6 +91,9 @@ pub type CCtx = {
     expr_arena_owned: mut list[bool]
     release_mode: mut bool
     leak_check: mut bool
+    profile: mut bool
+    heap_viz: mut bool
+    vprof: mut bool
     panic_present: mut bool
     current_ret_ctype: mut ref u8
     current_ret_is_void: mut bool
@@ -189,6 +192,9 @@ fn cc_new() ref CCtx = trust {
     ctx.expr_arena_owned = mem.new[bool]()
     ctx.release_mode = false
     ctx.leak_check = false
+    ctx.profile = false
+    ctx.heap_viz = false
+    ctx.vprof = false
     ctx.panic_present = false
     ctx.current_ret_ctype = c"int64_t"
     ctx.current_ret_is_void = false
@@ -10197,6 +10203,176 @@ fn is_std_child_name(name: ref u8) bool = trust {
     || cstr.cmp(name, c"thread") == 0
 }
 
+fn cc_prof_is_runtime_symbol(name: ref u8) bool = trust {
+    if cstr.starts_with(name, c"__sx_") {
+        return true
+    }
+    if cstr.starts_with(name, c"sx_") && !cstr.starts_with(name, c"sx__") {
+        return true
+    }
+    return false
+}
+
+fn cc_prof_is_user_source(file: ref u8) bool = trust {
+    if file == none || cstr.len(file) == 0 {
+        return false
+    }
+    if cstr.contains(file, c"spectrelib/") || cstr.contains(file, c"spectrelib\\") {
+        return false
+    }
+    return true
+}
+
+fn cc_emit_prof_wrapper(
+    ctx: mut ref CCtx,
+    params: ref void,
+    ret_ct: ref u8,
+    ret_unboxed: bool,
+    is_main: bool,
+    mangled: ref u8,
+    display: ref u8
+) void = trust {
+    val sidx: i64 = intern_string(ctx, display)
+    val name_buf: ref u8 = allocators.ScopedArena.alloc_or_none(
+        ctx.arena,
+        64 as usize
+    ) as ref u8
+    @snprintf(name_buf, 64, "sx__str{lld}", {sidx})
+    val impl_name: ref u8 = allocators.ScopedArena.alloc_or_none(
+        ctx.arena,
+        512 as usize
+    ) as ref u8
+    @snprintf(impl_name, 512, "__sx_prof_impl_{s}", {mangled})
+    if is_main {
+        emitln(ctx, c"int32_t main(int argc,char**argv){")
+    } else {
+        val sig: ref u8 = allocators.ScopedArena.alloc_or_none(
+            ctx.arena,
+            2048 as usize
+        ) as ref u8
+        @snprintf(sig, 2048, "static {s} {s}(", {ret_ct, mangled})
+        emit(ctx, sig)
+        if ret_unboxed {
+            emit(ctx, c"int64_t* sx__ret")
+        }
+        if params != none {
+            val plen: i64 = @len(params) as i64
+            if plen == 0 {
+                if !ret_unboxed {
+                    emit(ctx, c"void")
+                }
+            }
+            if ret_unboxed && plen > 0 {
+                emit(ctx, c",")
+            }
+            val pi: mut i64 = 0
+            for {
+                if pi >= plen {
+                    break
+                }
+                val p_opt = @get(params, pi as usize)
+                if p_opt is some param {
+                    val pn: ref u8 = parser.node_str_raw((param as ref parser.Node).d0)
+                    val pt: ref parser.Node = (param as ref parser.Node).d1 as ref parser.Node
+                    val pct: ref u8 = cc_c_type_of(ctx, pt)
+                    if pi > 0 {
+                        emit(ctx, c",")
+                    }
+                    val pb: ref u8 = allocators.ScopedArena.alloc_or_none(
+                        ctx.arena,
+                        1024 as usize
+                    ) as ref u8
+                    if cstr.cmp(pn, c"_") == 0 {
+                        @snprintf(pb, 1024, "{s} t__{lld}", {pct, pi})
+                    } else {
+                        @snprintf(pb, 1024, "{s} t_{s}", {pct, pn})
+                    }
+                    emit(ctx, pb)
+                }
+                pi++
+            }
+        } elif !ret_unboxed {
+            emit(ctx, c"void")
+        }
+        emitln(ctx, c"){")
+    }
+
+    val enter_buf: ref u8 = allocators.ScopedArena.alloc_or_none(
+        ctx.arena,
+        128 as usize
+    ) as ref u8
+    @snprintf(enter_buf, 128, "__sx_prof_enter({s});\n", {name_buf})
+    emit(ctx, enter_buf)
+
+    val call_prefix: ref u8 = allocators.ScopedArena.alloc_or_none(
+        ctx.arena,
+        256 as usize
+    ) as ref u8
+    if is_main {
+        emitln(ctx, c"int32_t sx__prof_r=__sx_prof_impl_main(argc,argv);")
+    } else {
+        if ret_unboxed || cstr.cmp(ret_ct, c"void") == 0 {
+            @snprintf(call_prefix, 256, "{s}(", {impl_name})
+        } else {
+            @snprintf(call_prefix, 256, "{s} sx__prof_r={s}(", {ret_ct, impl_name})
+        }
+        emit(ctx, call_prefix)
+        val first: mut bool = true
+        if ret_unboxed {
+            emit(ctx, c"sx__ret")
+            first = false
+        }
+        if params != none {
+            val plen2: i64 = @len(params) as i64
+            val pi2: mut i64 = 0
+            for {
+                if pi2 >= plen2 {
+                    break
+                }
+                val p2_opt = @get(params, pi2 as usize)
+                if p2_opt is some param2 {
+                    val pn2: ref u8 = parser.node_str_raw((param2 as ref parser.Node).d0)
+                    if !first {
+                        emit(ctx, c",")
+                    }
+                    if cstr.cmp(pn2, c"_") == 0 {
+                        val ab: ref u8 = allocators.ScopedArena.alloc_or_none(
+                            ctx.arena,
+                            64 as usize
+                        ) as ref u8
+                        @snprintf(ab, 64, "t__{lld}", {pi2})
+                        emit(ctx, ab)
+                    } else {
+                        val ab: ref u8 = allocators.ScopedArena.alloc_or_none(
+                            ctx.arena,
+                            512 as usize
+                        ) as ref u8
+                        @snprintf(ab, 512, "t_{s}", {pn2})
+                        emit(ctx, ab)
+                    }
+                    first = false
+                }
+                pi2++
+            }
+        }
+        emitln(ctx, c");")
+    }
+
+    val exit_buf: ref u8 = allocators.ScopedArena.alloc_or_none(
+        ctx.arena,
+        128 as usize
+    ) as ref u8
+    @snprintf(exit_buf, 128, "__sx_prof_exit({s});\n", {name_buf})
+    emit(ctx, exit_buf)
+    if is_main || (!ret_unboxed && cstr.cmp(ret_ct, c"void") != 0) {
+        emitln(ctx, c"return sx__prof_r;")
+    } else {
+        emitln(ctx, c"return;")
+    }
+    emitln(ctx, c"}")
+    emitln(ctx, c"")
+}
+
 fn gen_fn_prefixed(ctx: mut ref CCtx, fn_node: ref parser.Node, mod_prefix: ref u8) void = trust {
     val ns: ref u8 = parser.node_str_raw(fn_node.d1)
     val name: ref u8 = parser.node_str_raw(fn_node.d2)
@@ -10236,6 +10412,19 @@ fn gen_fn_prefixed(ctx: mut ref CCtx, fn_node: ref parser.Node, mod_prefix: ref 
     } else {
         @snprintf(display, 256, "{s}", {name})
     }
+    val instrument: bool = (ctx.profile || ctx.heap_viz)
+    && (ctx.vprof || cc_prof_is_user_source(ctx.current_src_file))
+    && !cc_prof_is_runtime_symbol(mangled)
+    && !parser.fn_is_variadic(fn_node)
+    && !parser.fn_is_inline(fn_node)
+    val def_name: mut ref u8 = mangled
+    if instrument {
+        def_name = allocators.ScopedArena.alloc_or_none(
+            ctx.arena,
+            512 as usize
+        ) as ref u8
+        @snprintf(def_name, 512, "__sx_prof_impl_{s}", {mangled})
+    }
     ctx.fn_name = mangled
     ctx.current_fn_display = display
     ctx.current_fn_file = ctx.current_src_file
@@ -10257,7 +10446,11 @@ fn gen_fn_prefixed(ctx: mut ref CCtx, fn_node: ref parser.Node, mod_prefix: ref 
     cc_clear_locals(ctx)
     emit_line_directive(ctx, fn_node.line)
     if is_main {
-        emitln(ctx, c"int32_t main(int argc,char**argv){")
+        if instrument {
+            emitln(ctx, c"static int32_t __sx_prof_impl_main(int argc,char**argv){")
+        } else {
+            emitln(ctx, c"int32_t main(int argc,char**argv){")
+        }
     } else {
         val sig: ref u8 = allocators.ScopedArena.alloc_or_none(
             ctx.arena,
@@ -10273,7 +10466,7 @@ fn gen_fn_prefixed(ctx: mut ref CCtx, fn_node: ref parser.Node, mod_prefix: ref 
             sig,
             1024,
             "{s}{s} {s}(",
-            {linkage, ret_ct, mangled}
+            {linkage, ret_ct, def_name}
         )
         emit(ctx, sig)
         if ret_unboxed {
@@ -10359,6 +10552,17 @@ fn gen_fn_prefixed(ctx: mut ref CCtx, fn_node: ref parser.Node, mod_prefix: ref 
     ctx.current_ret_unboxed = false
     emitln(ctx, c"}")
     emitln(ctx, c"")
+    if instrument {
+        cc_emit_prof_wrapper(
+            ctx,
+            params,
+            ret_ct,
+            ret_unboxed,
+            is_main,
+            mangled,
+            display
+        )
+    }
 }
 
 fn gen_extern_fn_prefixed(_: ref CCtx, _: ref parser.Node, _: ref u8) void = trust {
@@ -11695,7 +11899,15 @@ fn emit_c_preamble(ctx: ref CCtx) void = trust {
         ctx,
         c"static char* sx__rt_fmt(const char* f, int64_t* p){char* b=(char*)malloc(4096);if(!p){strcpy(b,f);return b;} snprintf(b,4096,f,p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);return b;}"
     )
-    if ctx.leak_check {
+    if ctx.profile || ctx.heap_viz {
+        if ctx.profile {
+            emitln_fwd(ctx, c"#define SX_PROF_SHOW 1")
+        }
+        if ctx.heap_viz {
+            emitln_fwd(ctx, c"#define SX_HEAP_SHOW 1")
+        }
+        emitln_view_fwd(ctx, codegen.instrumentation_runtime_c_source())
+    } elif ctx.leak_check {
         emitln_view_fwd(ctx, codegen.leak_runtime_c_source())
     }
 }
@@ -12265,7 +12477,10 @@ pub fn gen_module_c_test(
     src_target: ref u8,
     emit_line_directives: bool,
     simd_backend: i64,
-    leak_check: bool
+    leak_check: bool,
+    profile: bool,
+    heap_viz: bool,
+    vprof: bool
 ) ref u8 = trust {
     val ctx: mut ref CCtx = cc_new()
     defer {
@@ -12275,6 +12490,9 @@ pub fn gen_module_c_test(
     }
     ctx.release_mode = release_mode
     ctx.leak_check = leak_check
+    ctx.profile = profile
+    ctx.heap_viz = heap_viz
+    ctx.vprof = vprof
     ctx.panic_present = module.module_tree_has_file(
         root,
         c"spectrelib/panic/core.sx"
@@ -12405,7 +12623,10 @@ pub fn gen_module_c(
     src_target: ref u8,
     emit_line_directives: bool,
     simd_backend: i64,
-    leak_check: bool
+    leak_check: bool,
+    profile: bool,
+    heap_viz: bool,
+    vprof: bool
 ) ref u8 = trust {
     val ctx: mut ref CCtx = cc_new()
     defer {
@@ -12415,6 +12636,9 @@ pub fn gen_module_c(
     }
     ctx.release_mode = release_mode
     ctx.leak_check = leak_check
+    ctx.profile = profile
+    ctx.heap_viz = heap_viz
+    ctx.vprof = vprof
     ctx.panic_present = module.module_tree_has_file(
         root,
         c"spectrelib/panic/core.sx"

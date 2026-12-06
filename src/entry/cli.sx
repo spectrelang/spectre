@@ -101,6 +101,28 @@ pub fn run(
         )
     }
 
+    if cstr.cmp(input, c"prof") == 0 {
+        return tools.prof(
+            args,
+            argc,
+            input_arg_i,
+            exe_path,
+            arena,
+            frontend_arena
+        )
+    }
+
+    if cstr.cmp(input, c"hv") == 0 {
+        return tools.hv(
+            args,
+            argc,
+            input_arg_i,
+            exe_path,
+            arena,
+            frontend_arena
+        )
+    }
+
     if cstr.cmp(input, c"-h") == 0 || cstr.cmp(input, c"-help") == 0 {
         meta.print_usage()
         return 0
