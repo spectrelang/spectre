@@ -45,6 +45,9 @@ test "codegen does not leak" {
             false,
             check.cptr(src_target),
             false,
+            false,
+            false,
+            false,
             false
         )
         if output.qbe != none && cstr.len(output.qbe) > 0 {
